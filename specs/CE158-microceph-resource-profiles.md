@@ -59,7 +59,7 @@ CPU columns show logical CPUs per OSD based on the data device tier:
 * **`unmanaged` semantics:** Matches `ceph-osd` ("don't touch"). Switching a service back to `unmanaged` leaves existing daemon settings, pinning, and EPA claims in place without restarting running OSDs (`status` shows `unmanaged (keeps <profile>)` and continues verifying them). Newly added OSDs start unmanaged with Ceph defaults.
 * **Device tier:** Determined from `queue/rotational` and the device name (`nvme*` vs. other non-rotational vs. rotational). Unknown tiers (e.g., file-backed loop OSDs) use flash budgets and are marked degraded.
 * **NUMA node:** Takes `block.db` and `block.wal` devices into account alongside the data device; an OSD gets a node only if all present devices share it.
-* **Failed EPA claims:** `performance` blocks the host; `balanced` falls back to whole-node pinning (marked degraded); `minimal` falls back to unpinned (marked degraded).
+* **EPA claim refusal vs. no EPA:** Whole-node pinning applies only on hosts intentionally running without EPA. When EPA is active and refuses a claim (e.g., `general` pool exhausted), `performance` blocks the host; `balanced` and `minimal` do not fall back to whole-node pinning (which would overlap existing EPA claims on that node)—instead, if the daemon already holds a valid prior placement/claim, MicroCeph retains it and reports `degraded`, and otherwise starts the daemon with CPUs unpinned and reports `degraded`.
 
 ### Discovery and Planning
 
@@ -69,7 +69,7 @@ CPU columns show logical CPUs per OSD based on the data device tier:
 * **Single-node hosts:** Devices and NICs without a reported node default to the host's single usable NUMA node and count as aligned.
 * **Networks:** `public_network` is read from MicroCeph config and `cluster_network` from Ceph config (`ceph config get`). When `cluster_network` is unset, `public_network` stands in for it under strict rules (and can block `performance`). When `cluster_network` is set, `public_network` is best effort even under `performance` (a missing or spanning public address on a multi-node host degrades rather than blocks). If no up cluster-network interface reports a NUMA node (e.g., virtual NICs), `performance` degrades rather than blocking.
 * **Planning:** All managed daemons on a host share one CPU budget, placed in order of alignment: strict, then best effort, then none. Blocking profiles are all-or-nothing per service. Each daemon ends up `unmanaged`, `ok`, `degraded` (with a reason), or `blocked`.
-* **Pinning:** Uses claimed CPU subsets when EPA is present, or all usable CPUs on the node otherwise (`minimal` stays unpinned without EPA).
+* **Pinning:** On hosts intentionally running without EPA, `performance` and `balanced` pin to all usable CPUs on the daemon's NUMA node while `minimal` stays unpinned. When EPA is present, daemons pin only to CPUs claimed from EPA; if EPA refuses a claim under `balanced` or `minimal`, the daemon retains a valid prior placement or runs with CPUs unpinned (marked `degraded`) rather than falling back to whole-node pinning.
 * **Addresses and Ceph options:** Pinned OSDs bind `public_addr` and `cluster_addr` on their node when available, pass `ms_bind_before_connect=true` so outbound connections also originate from those addresses, and set `osd_numa_auto_affinity=false` with `osd_numa_node=-1` so Ceph does not widen CPU affinity.
 
 ### Settings and Start Wrapper
@@ -91,14 +91,16 @@ The wrapper never blocks a start. If hardware or an address is missing, the file
 
 A host turn restarts OSDs one at a time, only touching running OSDs (an active `osd` snap service with a live `ceph-osd` process) whose settings changed or drifted. Stopped or maintenance OSDs only get updated settings (and updated claims).
 
-OSDs whose CPU claim stays the same or shrinks are processed before those needing more CPUs. For blocking profiles, EPA pool room is checked before stopping a running OSD so it keeps its current allocation when room is insufficient.
+OSDs whose CPU claim stays the same or shrinks are processed before those needing more CPUs. Before stopping a running OSD to replace its EPA claim, MicroCeph checks EPA pool room: if room is insufficient, `performance` fails the turn while keeping the OSD on its current allocation, and `balanced`/`minimal` retain the OSD's valid prior allocation and report `degraded`.
 
-1. Write `<service>.<id>.restart` (local crash-recovery marker) and hold autostart (skip the OSD if `ready.removing` already holds it).
-2. Record `up_from` and run `ceph osd add-noout osd.N`.
-3. Stop the OSD, replace its EPA claim if needed (release old, claim new), write the new settings, release autostart, and reload the `osd` snap service (`snapctl restart --reload microceph.osd`) so only the stopped OSD respawns.
-4. Clear the `.restart` marker, wait until the OSD is up with a newer `up_from`, then run `rm-noout` and verify it.
+1. Wait for `ceph osd ok-to-stop osd.N` to succeed (with a bounded timeout; failing the turn without stopping the OSD on timeout) so stopping `osd.N` cannot push PGs below `min_size` if another replica became unavailable between restarts.
+2. Read `up_from` and whether `osd.N` already has a per-OSD `noout` flag from `ceph osd dump -f json`. Write `<service>.<id>.restart` (local crash-recovery marker recording `autostart_held` and `noout_added`) and hold autostart (skip the OSD if `ready.removing` already holds it).
+3. If `osd.N` did not already have per-OSD `noout`, persist `noout_added: true` in `.restart` and run `ceph osd add-noout osd.N`.
+4. Stop the OSD. If its EPA claim is being replaced, invalidate the old settings **before** releasing the old claim—deleting the local settings file first, then deleting the `resource_daemon_settings` row in `dqlite` (aborting before claim release if the `dqlite` delete fails)—so neither startup recovery nor `dqlite` resync can restart the OSD on CPUs it no longer holds. Then release the old claim and claim the new CPUs.
+5. Write the new settings (`dqlite` first, then the local file), release autostart, update `.restart` (`autostart_held: false`), and reload the `osd` snap service (`snapctl restart --reload microceph.osd`) so only the stopped OSD respawns.
+6. Wait until the OSD is up with a newer `up_from`. If `noout_added` is true, run `ceph osd rm-noout osd.N` (leaving pre-existing operator-set `noout` flags untouched). Remove `<service>.<id>.restart` only after autostart has been released and any rollout-owned `noout` has been cleared, then verify the OSD.
 
-After the last restarted OSD, the turn waits for all PGs to become `active+clean` (scrubbing allowed; a timeout fails the turn) so the next host never starts on a degraded cluster. If any step fails after stopping, the OSD is started anyway and the turn fails; if claim replacement or writing settings failed, its settings file is removed so it restarts unmanaged rather than on CPUs it may no longer hold. On `microcephd` startup, any `.restart` marker whose autostart is still held finishes releasing autostart and reloading the `osd` service.
+After the last restarted OSD, the turn waits for all PGs to become `active+clean` (scrubbing allowed; a timeout fails the turn) so the next host never starts on a degraded cluster. If any step fails after stopping, the OSD is started anyway (if old settings were invalidated or writing new settings failed, it restarts unmanaged rather than on CPUs it may no longer hold), any rollout-owned `noout` is cleared if possible, and the turn fails. On `microcephd` startup and periodic recovery, any remaining `<service>.<id>.restart` marker finishes releasing held autostart, reloads the `osd` service, and clears rollout-owned `noout` (only when `noout_added` is true) once the OSD is up—preserving any `noout` flag that was already set before the restart.
 
 Turns hold their own lock separate from short settings/claim updates and re-plan until the daemon set stabilizes, so new OSDs still receive settings during long rollouts.
 
@@ -107,7 +109,7 @@ Turns hold their own lock separate from short settings/claim updates and re-plan
 MicroCeph is strictly an EPA client. The operator or EPA charm sizes the `general` pool; EPA tracks claims without enforcing them.
 
 * **Claims:** One non-preemptive claim per daemon (`microceph.<service>.<id>`) from the `general` pool. `performance` and `balanced` claim on the daemon's node; `minimal` claims on any node.
-* **Reuse, replacement, and cleanup:** Valid claims are kept; a running daemon's claim is replaced only while the daemon is stopped. Unused `microceph.*` claims are released on every apply (claims referenced by existing daemon settings, including under `unmanaged`, are kept). Removing an OSD or member releases its claims (failing on error unless `--bypass-safety-checks` or `--force` is passed).
+* **Reuse, replacement, and cleanup:** Valid claims are kept; a running daemon's claim is replaced only while the daemon is stopped, and any claim replacement invalidates both the local settings file and `dqlite` row before calling EPA release so a crash mid-swap cannot restart the daemon on released CPUs. Unused `microceph.*` claims are released on every apply (claims referenced by existing daemon settings, including under `unmanaged`, are kept). Removing an OSD or member releases its claims (failing on error unless `--bypass-safety-checks` or `--force` is passed).
 * **Outages:** If EPA is unreachable while any managed daemon's settings hold a claim, apply fails rather than dropping claims and falling back to whole-node pinning.
 * **Protocol:** Connects to `/var/snap/epa-orchestrator/current/data/epa.sock` (one JSON request per connection, v1.0). `list_allocations` must report `non-preemptive-allocations` and `cpu-pools`, and MicroCeph refuses to use EPA if any `microceph.*` claim exists in EPA's default (`isolated`) pool. Uses `allocate_numa_cores` (`numa_node`, `num_of_cores`) and `allocate_cores` (`num_of_cores: -1` releases a claim), sending and confirming `pool: general` and `preemption_policy: non-preemptive` on every response.
 * **Access:** MicroCeph plugs a new EPA content interface for the socket (requires snap store auto-connect).
@@ -153,16 +155,13 @@ Daemons are verified after restart and every 10 minutes thereafter (alongside re
 
 ### Documentation Impact
 
-### Documentation impact
-
 * **How-to guide (`docs/snap/how-to/configure-resource-profiles.rst`, new)**
   * Previewing placement with `microceph cluster resources status osd --dry-run <profile>`.
   * Applying profiles and `--cpus` overrides, monitoring rollouts, recovering failed turns (`retry` vs. superseding with another profile), and the "don't touch" semantics of switching back to `unmanaged`.
   * Operational prerequisites: configuring per-socket `public_network` CIDRs at bootstrap, same-NUMA-node LACP bonding (`xmit_hash_policy=layer3+4`) vs. spanning bonds, host source-policy routing/ARP, NPS/SNC awareness, and using `balanced` (`preferred`) next to hugepage-backed VMs.
   * EPA setup: connecting the EPA content interface, sizing the `general` pool, and what happens during EPA outages.
-  
 * **CLI reference**
-* **API reference:**  in `docs/openapi/openapi.yaml`
+* **API reference:** in `docs/openapi/openapi.yaml`
 
 
 ## Further Information
