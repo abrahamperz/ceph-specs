@@ -184,5 +184,7 @@ We will eventually also add support for driving EPA orchestration via the MicroC
 
 ### References
 
+* [CE160: MicroCeph: Static JSON CPU Resource Provider](CE160-microceph-static-cpu-resources.md) — companion specification for providing host-level CPU pools via a static JSON file instead of the EPA orchestrator (for non-EPA hosts and future `snapd`/cgroup-backed deployments).
+
 
 
